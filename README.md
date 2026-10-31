@@ -12,8 +12,8 @@ the `/apps` bundle tree.
 ## Where netman fits
 
 LoricaOS is decomposed into independent repositories. netman is a leaf: a GUI
-application that talks to the compositor and queries the kernel for network
-state.
+application that talks to the compositor and uses the kernel's capability-gated
+network controls.
 
 | Repo | Role |
 |------|------|
@@ -38,6 +38,9 @@ cards — a status card (a colored dot plus "Connected" / "Not connected" for
   subnet mask is also shown as a prefix length (`/24`). DNS is read from the
   first `nameserver` line of `/etc/resolv.conf`. IPv4 fields are formatted from
   network-byte-order `u32`s.
+- **Wi-Fi.** Lists AX200 scan results and connects to open or WPA2-PSK/CCMP
+  networks. WPA2 passphrases are entered in a masked prompt and cleared after
+  the association request.
 - **Refresh.** Auto-refreshes about once a second (the 16 ms loop refreshes every
   60th tick), and on demand via the Refresh button or Enter / Space. A redraw is
   only triggered when the state actually changes. Esc or a close request quits.
@@ -47,14 +50,9 @@ cards — a status card (a colored dot plus "Connected" / "Not connected" for
 
 ## Status
 
-netman is **early-stage** and deliberately **read-only**. It can *display* the
-interface configuration but cannot change it: active control — DHCP renew, static
-addressing, bringing a link up or down — requires the `NET_ADMIN` capability,
-which is intentionally **not** in herald's safe-package allowlist (see
-Capabilities). A follow-up will add real network configuration through a small
-privileged helper once a vetted privileged path exists; until then netman is a
-status panel only. The "Managed by DHCP" hint reflects that configuration is
-currently automatic and not user-editable here.
+netman manages AX200 Wi-Fi association and displays the resulting interface
+configuration. DHCP, static addressing, and link administration remain automatic
+and are not user-editable here.
 
 ## Capabilities
 
@@ -63,18 +61,16 @@ capabilities granted by kernel policy at exec time. netman's policy
 (`pkg/etc/aegis/caps.d/netman`, installed to `/etc/aegis/caps.d/netman`) is:
 
 ```
-service NET_SOCKET
+service NET_SOCKET NET_ADMIN
 ```
 
 - **`service`** — the baseline profile; lets netman connect to the compositor
   over the Lumen socket.
-- **`NET_SOCKET`** — the one capability beyond baseline. It authorizes the
+- **`NET_SOCKET`** — authorizes the
   `sys_netcfg` op=1 query that reads the live `eth0` state netman displays.
+- **`NET_ADMIN`** — authorizes the explicit scan and association operations.
 
-netman holds no `AUTH`, `SETUID`, or `FB` capability, and crucially it does
-**not** hold `NET_ADMIN` — so it cannot reconfigure the interface. That omission
-is intentional: it is what keeps netman a safe, signature-trusted package and is
-the reason this version is read-only (see Status).
+netman holds no `AUTH`, `SETUID`, or `FB` capability.
 
 ## Building
 
@@ -112,7 +108,7 @@ herald.
 manifest                          id=lumen-netman, class=system, depends=lumen
 apps/netman/netman                the network panel binary (stripped)
 apps/netman/app.ini               the Lumen app-bundle manifest (name=Network Manager, exec=netman)
-etc/aegis/caps.d/netman           its capability policy (service NET_SOCKET)
+etc/aegis/caps.d/netman           its capability policy (service NET_SOCKET NET_ADMIN)
 ```
 
 ## Repository layout

@@ -22,6 +22,11 @@ SRCS = $(wildcard src/*.c)
 
 all: package
 
+test:
+	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
+	  $(CC) -std=c11 -O2 -ffunction-sections -fdata-sections -Itoolkit/include \
+	  tests/wifi-selection.c -Wl,--gc-sections -o "$$tmp" && "$$tmp"
+
 # Pinned toolkit artifact (the kernel-style fetched build dependency).
 toolkit/include/glyph.h:
 	sh tools/fetch-glyph.sh $(GLYPH_VERSION) toolkit

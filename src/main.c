@@ -4,11 +4,7 @@
  * subnet, gateway, DNS and MAC, refreshing automatically. Speaks the Lumen
  * external window protocol (same pattern as settings / calculator).
  *
- * Network state is read from the kernel via sys_netcfg op=1 (needs the
- * NET_SOCKET capability) plus /etc/resolv.conf for DNS. This v1 is read-only;
- * active control (DHCP renew / static config) needs the NET_ADMIN capability,
- * which is intentionally NOT in herald's safe-package allowlist — a follow-up
- * will add it via a small privileged helper.
+ * Network state and AX200 association are controlled through sys_netcfg.
  *
  * Shipped built-in under /apps/netman AND packaged as a herald .hpkg so it can
  * be updated from the repo.
@@ -72,6 +68,13 @@ static struct {
     int           wifi_n;         /* -1 = no adapter, >=0 = count */
 
     int           refresh_x, refresh_y, refresh_w, refresh_h;
+    int           wifi_list_y, wifi_row_step, wifi_rows;
+    int           prompt_net;
+    char          prompt_ssid[33];
+    char          pass[64];
+    int           pass_len;
+    char          status[96];
+    int           connect_x, connect_y, connect_w, connect_h;
 } g_st;
 
 static volatile sig_atomic_t s_term = 0;
@@ -80,6 +83,35 @@ static void sigterm_handler(int s) { (void)s; s_term = 1; }
 /* ── Top-bar menu ─────────────────────────────────────────────────────── */
 
 static int refresh_state(void);
+
+typedef struct { char ssid[33]; char pass[64]; } wifi_connect_t;
+
+static void connect_wifi(const char *ssid)
+{
+    wifi_connect_t req;
+    memset(&req,0,sizeof(req));
+    strncpy(req.ssid,ssid,sizeof(req.ssid)-1);
+    memcpy(req.pass,g_st.pass,(size_t)g_st.pass_len);
+    long rc=syscall(SYS_NETCFG,3,(long)&req,0,0);
+    int dhcp = rc == 0 ? system("/bin/vigictl restart dhcp") : 0;
+    memset(&req,0,sizeof(req));memset(g_st.pass,0,sizeof(g_st.pass));g_st.pass_len=0;
+    snprintf(g_st.status,sizeof(g_st.status),"%s",rc!=0?"Connection failed":dhcp!=0?"Connected; DHCP restart failed":"Connected");
+    g_st.prompt_net=-1;refresh_state();g_st.dirty=1;
+}
+
+static void select_wifi(int row)
+{
+    g_st.status[0] = 0;
+    if (g_st.wifi[row].sec) {
+        memcpy(g_st.prompt_ssid, g_st.wifi[row].ssid, sizeof(g_st.prompt_ssid));
+        g_st.prompt_ssid[sizeof(g_st.prompt_ssid) - 1] = '\0';
+        g_st.prompt_net = row;
+        g_st.pass_len = 0;
+        g_st.dirty = 1;
+    } else {
+        connect_wifi(g_st.wifi[row].ssid);
+    }
+}
 
 enum { CMD_RESCAN = 1, CMD_CLOSE };
 
@@ -97,7 +129,7 @@ static void publish_menu(void)
 static void menu_invoke(uint32_t cmd)
 {
     switch (cmd) {
-    case CMD_RESCAN: if (refresh_state()) g_st.dirty = 1; break;
+    case CMD_RESCAN: (void)syscall(SYS_NETCFG, 4, 0, 0, 0); if (refresh_state()) g_st.dirty = 1; break;
     case CMD_CLOSE:  g_st.done = 1; break;
     }
 }
@@ -164,6 +196,8 @@ static int refresh_state(void)
     memcpy(prev_dns, g_st.dns, sizeof(prev_dns));
 
     int prev_wifi_n = g_st.wifi_n;
+    wifi_net_t prev_wifi[WIFI_MAX];
+    memcpy(prev_wifi, g_st.wifi, sizeof(prev_wifi));
 
     memset(&g_st.net, 0, sizeof(g_st.net));
     g_st.have_net = (syscall(SYS_NETCFG, 1, (long)&g_st.net, 0, 0) == 0);
@@ -176,7 +210,8 @@ static int refresh_state(void)
     return prev_have != g_st.have_net ||
            memcmp(&prev, &g_st.net, sizeof(prev)) != 0 ||
            strcmp(prev_dns, g_st.dns) != 0 ||
-           prev_wifi_n != g_st.wifi_n;
+           prev_wifi_n != g_st.wifi_n ||
+           memcmp(prev_wifi, g_st.wifi, sizeof(prev_wifi)) != 0;
 }
 
 /* ── Render ───────────────────────────────────────────────────────────── */
@@ -281,6 +316,7 @@ static void render(void)
     int list_y = wc_y + CARD_PAD + TYPE_CAPTION + SP_3;
     int row_step = ROW_H + 2;
     int avail_rows = (wc_y + wc_h - CARD_PAD - list_y) / row_step;
+    g_st.wifi_list_y=list_y;g_st.wifi_row_step=row_step;g_st.wifi_rows=0;
 
     if (g_st.wifi_n < 0) {
         draw_text_sz(TYPE_BODY, PAD + CARD_PAD, list_y,
@@ -290,12 +326,15 @@ static void render(void)
                      "No networks found", THEME_TEXT_FAINT);
     } else {
         int rows = g_st.wifi_n < avail_rows ? g_st.wifi_n : avail_rows;
+        g_st.wifi_rows=rows;
         for (int i = 0; i < rows; i++) {
             wifi_net_t *w = &g_st.wifi[i];
             int ry = list_y + i * row_step;
+            char label[40];
+            snprintf(label, sizeof(label), "%d  %s", i + 1, w->ssid);
             if (w->connected)
                 draw_circle_filled(s, PAD + CARD_PAD + 4, ry + TYPE_BODY / 2, 4, THEME_OK);
-            draw_text_sz(TYPE_BODY, PAD + CARD_PAD + 16, ry, w->ssid,
+            draw_text_sz(TYPE_BODY, PAD + CARD_PAD + 16, ry, label,
                          w->connected ? THEME_OK : THEME_TEXT);
             /* right side: optional "ch N", then a lock for secured networks */
             int rx = PAD + cw - CARD_PAD;
@@ -326,7 +365,24 @@ static void render(void)
         ? "Managed by DHCP. Configuration is automatic."
         : "No lease. Check the cable or DHCP server.";
     draw_text_sz(TYPE_CAPTION, bx + bw + SP_4,
-                 by + (bh - TYPE_CAPTION) / 2 - 1, hint, THEME_TEXT_DIM);
+                 by + (bh - TYPE_CAPTION) / 2 - 1,
+                 g_st.status[0]?g_st.status:hint, THEME_TEXT_DIM);
+
+    if(g_st.prompt_net>=0){
+        int mw=360,mh=150,mx=(WIN_W-mw)/2,my=(WIN_H-mh)/2;
+        draw_rounded_rect(s,mx,my,mw,mh,R_MD,THEME_SURFACE_2);
+        draw_rounded_outline(s,mx,my,mw,mh,R_MD,1,THEME_BORDER);
+        draw_text_sz(TYPE_TITLE,mx+SP_4,my+SP_4,"Wi-Fi password",THEME_TEXT);
+        draw_text_sz(TYPE_CAPTION,mx+SP_4,my+SP_4+TYPE_TITLE+SP_2,
+                     g_st.prompt_ssid,THEME_TEXT_DIM);
+        char stars[64];for(int i=0;i<g_st.pass_len;i++)stars[i]='*';stars[g_st.pass_len]=0;
+        draw_rounded_outline(s,mx+SP_4,my+72,mw-2*SP_4,32,R_SM,1,THEME_BORDER);
+        draw_text_sz(TYPE_BODY,mx+SP_4+8,my+80,stars,THEME_TEXT);
+        g_st.connect_x=mx+mw-112;g_st.connect_y=my+mh-38;
+        g_st.connect_w=96;g_st.connect_h=28;
+        draw_button(g_st.connect_x,g_st.connect_y,g_st.connect_w,g_st.connect_h,
+                    "Connect",g_st.pass_len>=8?THEME_ACCENT:THEME_SURFACE_2);
+    }
 
     lumen_window_present(g_st.lwin);
 }
@@ -362,6 +418,7 @@ int main(int argc, char **argv)
     };
 
     font_init();
+    g_st.prompt_net=-1;
     publish_menu();
 
     struct sigaction sa;
@@ -386,7 +443,19 @@ int main(int argc, char **argv)
             if (ev.type == LUMEN_EV_MENU_INVOKE) menu_invoke(ev.menu.command);
             if (ev.type == LUMEN_EV_KEY && ev.key.pressed) {
                 char k = (char)ev.key.keycode;
+                if(g_st.prompt_net>=0){
+                    if(k=='\x1b'){memset(g_st.pass,0,sizeof(g_st.pass));g_st.pass_len=0;g_st.prompt_net=-1;g_st.dirty=1;continue;}
+                    if(k=='\b'||k==127){if(g_st.pass_len>0)g_st.pass[--g_st.pass_len]=0;g_st.dirty=1;continue;}
+                    if(k=='\r'||k=='\n'){if(g_st.pass_len>=8)connect_wifi(g_st.prompt_ssid);continue;}
+                    if(k>=0x20&&k<=0x7e&&g_st.pass_len<63){g_st.pass[g_st.pass_len++]=k;g_st.pass[g_st.pass_len]=0;g_st.dirty=1;}
+                    continue;
+                }
                 if (k == '\x1b') break;
+                if(k>='1'&&k<='9'){
+                    int row=k-'1';
+                    if(row<g_st.wifi_rows) select_wifi(row);
+                    continue;
+                }
                 if (k == '\r' || k == '\n' || k == ' ') {
                     if (refresh_state()) g_st.dirty = 1;
                 }
@@ -394,9 +463,18 @@ int main(int argc, char **argv)
             if (ev.type == LUMEN_EV_MOUSE &&
                 ev.mouse.evtype == LUMEN_MOUSE_DOWN &&
                 (ev.mouse.buttons & 1) &&
-                hit(ev.mouse.x, ev.mouse.y, g_st.refresh_x, g_st.refresh_y,
-                    g_st.refresh_w, g_st.refresh_h)) {
-                if (refresh_state()) g_st.dirty = 1;
+                hit(ev.mouse.x,ev.mouse.y,g_st.refresh_x,g_st.refresh_y,g_st.refresh_w,g_st.refresh_h)) {
+                if(refresh_state())g_st.dirty=1;
+            } else if(ev.type==LUMEN_EV_MOUSE&&ev.mouse.evtype==LUMEN_MOUSE_DOWN&&
+                      (ev.mouse.buttons&1)&&g_st.prompt_net<0){
+                int row=(ev.mouse.y-g_st.wifi_list_y)/g_st.wifi_row_step;
+                if(ev.mouse.y>=g_st.wifi_list_y&&row>=0&&row<g_st.wifi_rows){
+                    select_wifi(row);
+                }
+            } else if(ev.type==LUMEN_EV_MOUSE&&ev.mouse.evtype==LUMEN_MOUSE_DOWN&&
+                      (ev.mouse.buttons&1)&&g_st.prompt_net>=0){
+                if(g_st.pass_len>=8&&hit(ev.mouse.x,ev.mouse.y,g_st.connect_x,
+                   g_st.connect_y,g_st.connect_w,g_st.connect_h))connect_wifi(g_st.prompt_ssid);
             }
         } else {
             /* Timeout tick (~16ms). Auto-refresh once a second. */
